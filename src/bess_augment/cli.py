@@ -55,14 +55,18 @@ def cmd_profiles(args, cfg):
 
 
 def cmd_fit(args, cfg):
-    fit = fit_cells()
+    variants = C.exponent_variants(cfg)
     args.results_dir.mkdir(parents=True, exist_ok=True)
-    out = {k: {"params": {p: float(v) for p, v in fit[k].params.items()},
-               "stderr": {p: float(v) for p, v in fit[k].stderr.items()},
-               "rmse_pct": fit[k].rmse_pct} for k in ("calendar", "cycle")}
-    out["model"] = {k: float(v) for k, v in asdict(fit["model"]).items()}
+    out = {}
+    for name, z in variants.items():
+        f = fit_cells(z_cal=z[0], z_cyc=z[1])
+        out[name] = {k: {"params": {p: float(v) for p, v in f[k].params.items()},
+                         "stderr": {p: float(v) for p, v in f[k].stderr.items()},
+                         "rmse_pct": f[k].rmse_pct} for k in ("calendar", "cycle")}
+        out[name]["model"] = {k: float(v) for k, v in asdict(f["model"]).items()}
     (args.results_dir / "aging_fit.json").write_text(json.dumps(out, indent=2))
-    log.info("ageing model: %s", out["model"])
+    fit = fit_cells(z_cal=variants["central"][0], z_cyc=variants["central"][1])
+    log.info("ageing model: %s", out["central"]["model"])
     return fit
 
 
@@ -72,30 +76,36 @@ def cmd_run(args, cfg):
     profiles, st, ptable = cmd_profiles(args, cfg)
     fit = cmd_fit(args, cfg)
     model = fit["model"]
-    cache = args.data_dir / "analysis.pkl"
-    if args.reuse_analysis and cache.exists():
+    # local caches written by this command itself (data/ is not part of the repository), never downloaded
+    cache, cache_risk = args.data_dir / "analysis.pkl", args.data_dir / "risk.pkl"
+    curves = {k: pipeline.curve_for(cfg, profiles, *k) for k in profiles}
+    if args.reuse_analysis and cache.exists() and cache_risk.exists():
         res = pickle.loads(cache.read_bytes())
-        log.info("analysis loaded from %s", cache)
+        exps, exp_paths, risk, bands = pickle.loads(cache_risk.read_bytes())
+        log.info("analysis, exponent sensitivity and risk loaded from %s", args.data_dir)
     else:
         res = pipeline.analyse(cfg, profiles, model, jobs=args.jobs)
         cache.write_bytes(pickle.dumps(res))
+        exps, exp_paths = pipeline.exponent_sensitivity(cfg, st, curves, jobs=args.jobs)
+        risk, bands = pipeline.risk(cfg, fit, st, res["plans"], curves)
+        cache_risk.write_bytes(pickle.dumps((exps, exp_paths, risk, bands)))
     r = args.results_dir
     res["soh_path"].to_csv(r / "soh_paths.csv", index=False, float_format="%.5g")
     res["compliance"].to_csv(r / "compliance_years.csv", index=False, float_format="%.5g")
     res["strategies"].to_csv(r / "strategies.csv", index=False, float_format="%.6g")
     res["paths"].to_csv(r / "strategy_paths.csv", index=False, float_format="%.6g")
     res["schedule_grid"].to_csv(r / "schedule_grid.csv", index=False, float_format="%.6g")
-    pipeline.capture_sensitivity(cfg, res["strategies"]).to_csv(r / "capture_sensitivity.csv", index=False,
-                                                                float_format="%.6g")
-    curves = {k: pipeline.curve_for(cfg, profiles, *k) for k in profiles}
-    risk, bands = pipeline.risk(cfg, fit, st, res["plans"], curves)
+    pipeline.capture_sensitivity(cfg, res["strategies"], res["capture_free"]).to_csv(
+        r / "capture_sensitivity.csv", index=False, float_format="%.6g")
+    exps.to_csv(r / "exponent_sensitivity.csv", index=False, float_format="%.6g")
+    exp_paths.to_csv(r / "exponent_soh_paths.csv", index=False, float_format="%.5g")
     risk.to_csv(r / "risk.csv", index=False, float_format="%.5g")
     bands.to_csv(r / "risk_bands.csv", index=False, float_format="%.5g")
     warranty = pipeline.warranty_table(cfg, profiles, st, res["soh_path"])
     warranty.to_csv(r / "warranty.csv", index=False, float_format="%.5g")
     calls = pipeline.call_exposure(cfg, res["soh_path"])
     calls.to_csv(r / "call_exposure.csv", index=False, float_format="%.5g")
-    plots.make_all(cfg, ptable, res, risk, bands, warranty, fit, args.img_dir, args.dashboard)
+    plots.make_all(cfg, ptable, res, risk, bands, warranty, fit, exps, exp_paths, args.img_dir, args.dashboard)
     (r / "run.json").write_text(json.dumps({
         "prices": cfg["data"], "contract_years": cfg["capacity_market"]["contract_years"],
         "requirement": cfg["capacity_market"]["requirement"], "temp_c": cfg["analysis"]["temp_c"],
@@ -114,7 +124,8 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, default=1, help="worker processes for the optimisation")
     ap.add_argument("--refresh", action="store_true", help="download prices and recompute profiles again")
     ap.add_argument("--reuse-analysis", action="store_true",
-                    help="reuse the strategy analysis cached in data/analysis.pkl (after changing only charts or risk)")
+                    help="reuse the analysis, exponent sensitivity and risk cached in data/analysis.pkl and "
+                         "data/risk.pkl (after changing only charts)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,

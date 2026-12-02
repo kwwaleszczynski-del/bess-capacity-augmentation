@@ -70,3 +70,25 @@ def test_bundled_cell_data():
     assert set(cells["mode"]) == {"calendar", "cycling"}
     assert cells["cell"].nunique() == 12
     assert (cells.groupby("cell")["q_dis_ah"].last() < cells.groupby("cell")["q_dis_ah"].max()).all()
+
+
+def test_free_exponents_recover_synthetic_exponents():
+    true = AgingModel(k_cal=8e-4, ea_cal=30_000, gamma=0.0, z_cal=0.6, k_cyc=1.3e-3, ea_cyc=30_000, z_cyc=0.5)
+    cells = load_cells()
+    rows = []
+    for _, r in cells.iterrows():
+        if r["mode"] == "calendar":
+            loss = true.calendar_loss(r["days"], r["storage_soc"] / 100, r["chamber_temp_c"])
+        else:
+            socs = np.linspace(0, 1, 21)
+            k = np.mean(true.k_cal_at(socs, r["cell_temp_c"]) ** (1 / 0.6)) ** 0.6
+            loss = k * r["days"] ** 0.6 + true.cycle_loss(r["checkup"], r["cell_temp_c"])
+        rows.append(dict(r, q_dis_ah=190.0 * (1 - loss)))
+    data = pd.DataFrame(rows)
+    free = fit_cells(data, z_cal=None, z_cyc=None)
+    assert free["model"].z_cal == pytest.approx(0.6, abs=0.02)
+    assert free["model"].z_cyc == pytest.approx(0.5, abs=0.03)
+    assert free["calendar"].cov.shape == (4, 4) and free["cycle"].cov.shape == (3, 3)
+    fixed = fit_cells(data)                               # central exponents: a worse fit of the same data
+    assert (fixed["model"].z_cal, fixed["model"].z_cyc) == (0.5, 1.0)
+    assert fixed["cycle"].rmse_pct > free["cycle"].rmse_pct

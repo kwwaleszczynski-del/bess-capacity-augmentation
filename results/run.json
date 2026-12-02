@@ -7,5 +7,5 @@
   "requirement": "four_hour_rule",
   "temp_c": 25.0,
   "risk_samples": 500,
-  "runtime_s": 102.7
+  "runtime_s": 25.5
 }

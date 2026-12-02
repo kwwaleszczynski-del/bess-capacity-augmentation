@@ -63,7 +63,7 @@ def test_capture_sensitivity_matches_cashflows(cfg, model, daily_cycle_stress):
     curve = pd.Series({1.0: 200_000.0, 2.0: 400_000.0})
     plans = {"none": Plan("none", 2.0), "overbuild": bridge_plan(case, []), "augment_opt": bridge_plan(case, [8])}
     key = dict(duration_h=2.0, profile=cfg["analysis"]["base_profile"], temp_c=cfg["analysis"]["temp_c"],
-               scenario="base")
+               scenario="base", dispatch="nominal")
     pv = {k: cashflows(p, simulate(p, case), econ, curve)[1] for k, p in plans.items()}
     assert pv["overbuild"]["pv_arbitrage"] == pytest.approx(pv["augment_opt"]["pv_arbitrage"], rel=1e-6)
     assert pv["none"]["pv_arbitrage"] < pv["overbuild"]["pv_arbitrage"]          # a faded battery earns less
@@ -77,3 +77,21 @@ def test_capture_sensitivity_matches_cashflows(cfg, model, daily_cycle_stress):
             assert r["npv"] == pytest.approx(cashflows(p, simulate(p, case), e, curve)[1]["npv"])
         assert g.loc[g["strategy"] == "augment_opt", "npv_vs_augment_opt"].iloc[0] == 0
         assert g["npv_vs_best"].max() == 0
+
+
+def test_capture_sensitivity_adds_free_plans(cfg, model, daily_cycle_stress):
+    case = make_case(cfg, model, daily_cycle_stress, 2.0, cfg["analysis"]["temp_c"])
+    econ = C.economics_for(cfg, 1.0, 2.0, case.years)
+    key = dict(duration_h=2.0, profile=cfg["analysis"]["base_profile"], temp_c=cfg["analysis"]["temp_c"],
+               scenario="base", dispatch="nominal")
+    plan = bridge_plan(case, [8])
+    pv = cashflows(plan, simulate(plan, case), econ)[1]
+    strat = pd.DataFrame([dict(key, strategy="augment_opt", plan=plan.label(), **pv)])
+    free = pd.DataFrame([dict(key, capture_rate=c, strategy="augment_npv", plan="x", pv_arbitrage=0.0,
+                              npv=pv["npv"] + 1.0, shortfall_mw_years=0.1) for c in cfg["economics"]["capture_rates"]])
+    out = capture_sensitivity(cfg, strat, free)
+    assert len(out) == 2 * len(cfg["economics"]["capture_rates"])
+    for c, g in out.groupby("capture_rate"):
+        assert set(g["strategy"]) == {"augment_opt", "augment_npv"} and g["npv_vs_best"].max() == 0
+    base = out[out["capture_rate"] == cfg["economics"]["arbitrage_capture"]].set_index("strategy")
+    assert base.loc["augment_npv", "npv_vs_augment_opt"] == pytest.approx(1.0)

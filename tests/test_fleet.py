@@ -76,3 +76,36 @@ def test_per_sample_parameters(model, daily_cycle_stress):
     single = advance(Fleet.build(2.0), Case(model, daily_cycle_stress, 25.0, 2.0, 2.0, 5), 5)
     assert np.allclose(e[:, 0], single[:, 0])
     assert (e[:, 1] < e[:, 0]).all()
+
+
+def test_available_dispatch_without_headroom_equals_nominal(model, daily_cycle_stress):
+    nominal = Case(model, daily_cycle_stress, 25.0, e_op=2.0, e_req=2.0, years=10)
+    grid = ((1.0, daily_cycle_stress), (4.0, daily_cycle_stress))
+    available = Case(model, daily_cycle_stress, 25.0, e_op=2.0, e_req=2.0, years=10, dispatch="available",
+                     stress_grid=grid)
+    a = simulate(Plan("x", 2.0), nominal)["avail_end_mwh"]
+    b = simulate(Plan("x", 2.0), available)["avail_end_mwh"]
+    assert np.allclose(a, b)                              # no headroom: the cells cycle at full depth either way
+
+
+def test_available_dispatch_cycles_headroom(model, daily_cycle_stress):
+    nominal = Case(model, daily_cycle_stress, 25.0, e_op=2.0, e_req=2.0, years=10)
+    grid = ((1.0, daily_cycle_stress), (4.0, daily_cycle_stress))
+    available = Case(model, daily_cycle_stress, 25.0, e_op=2.0, e_req=2.0, years=10, dispatch="available",
+                     stress_grid=grid)
+    a = simulate(Plan("x", 3.0), nominal)["soh_initial_modules"]
+    b = simulate(Plan("x", 3.0), available)["soh_initial_modules"]
+    assert (b < a).all()                                  # headroom dispatched: full-depth cycles, faster fade
+
+
+def test_available_dispatch_interpolates_in_duration(model, daily_cycle_stress):
+    half = daily_cycle_stress.scaled(0.5)                 # a longer battery: half the equivalent cycles
+    grid = ((2.0, daily_cycle_stress), (4.0, half), (6.0, half))
+    c = Case(model, daily_cycle_stress, 25.0, e_op=2.0, e_req=2.0, years=1, steps_per_year=1, dispatch="available",
+             stress_grid=grid)
+    f2, f3, f4 = Fleet.build(2.0), Fleet.build(3.0), Fleet.build(4.0)
+    advance(f2, c)
+    advance(f3, c)
+    advance(f4, c)
+    assert f4.a_cyc[0, 0] < f3.a_cyc[0, 0] < f2.a_cyc[0, 0]
+    assert f3.a_cyc[0, 0] == pytest.approx((f2.a_cyc[0, 0] + f4.a_cyc[0, 0]) / 2)

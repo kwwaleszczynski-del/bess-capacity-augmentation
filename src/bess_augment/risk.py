@@ -2,8 +2,11 @@
 
 Ageing parameters are drawn from the joint normal distribution of the cell fit (parameter covariance, so the strong
 correlation between a rate constant at 25 degC and its activation energy is kept), and the cell temperature from a
-normal distribution around the design temperature (HVAC control, spread between containers). Every plan designed on
-the central parameters is then run for all samples at once:
+normal distribution around the design temperature (HVAC control, spread between containers). The exponents of the
+model are either those of the central model, or drawn for every sample from grids of plausible values: the rate
+constants are then refitted to the cell data for that pair of exponents and drawn from that fit (the data cannot pin
+the exponents down, and the rate constants depend strongly on them). Every plan designed on the central parameters
+is then run for all samples at once:
 
 * fixed plan: the energy built and the augmentation sizes are those of the central design;
 * adaptive plan: the augmentation years are kept, but every augmentation is sized for the sample's own ageing, as an
@@ -26,16 +29,33 @@ import pandas as pd
 from bess_augment.fleet import Case, Fleet, Plan, advance, apply_event, bridge
 
 
-def sample_case(case: Case, fit: dict, n: int, temp_sd: float = 2.0, seed: int = 1) -> Case:
-    """``case`` with n samples of the ageing parameters and the cell temperature."""
-    rng = np.random.default_rng(seed)
+def _draw(fit: dict, n: int, rng: np.random.Generator) -> dict:
+    """n draws of the rate constants of one fit (exponents fixed in that fit)."""
     cal, cyc = fit["calendar"], fit["cycle"]
-    mc = rng.multivariate_normal([cal.params[k] for k in ("k_cal", "ea_cal", "gamma")], cal.cov, n)
-    my = rng.multivariate_normal([cyc.params[k] for k in ("k_cyc", "ea_cyc")], cyc.cov, n)
-    m = case.model
-    model = replace(m, k_cal=np.maximum(mc[:, 0], 0.1 * m.k_cal), ea_cal=mc[:, 1], gamma=mc[:, 2],
-                    k_cyc=np.maximum(my[:, 0], 0.1 * m.k_cyc), ea_cyc=my[:, 1],
-                    z_cal=np.full(n, m.z_cal), z_cyc=np.full(n, m.z_cyc), beta=np.full(n, m.beta))
+    mc = rng.multivariate_normal([cal.params[k] for k in ("k_cal", "ea_cal", "gamma")], cal.cov[:3, :3], n)
+    my = rng.multivariate_normal([cyc.params[k] for k in ("k_cyc", "ea_cyc")], cyc.cov[:2, :2], n)
+    return {"k_cal": np.maximum(mc[:, 0], 0.1 * cal.params["k_cal"]), "ea_cal": mc[:, 1], "gamma": mc[:, 2],
+            "k_cyc": np.maximum(my[:, 0], 0.1 * cyc.params["k_cyc"]), "ea_cyc": my[:, 1],
+            "z_cal": np.full(n, cal.params["z_cal"]), "z_cyc": np.full(n, cyc.params["z_cyc"])}
+
+
+def sample_case(case: Case, fit: dict, n: int, temp_sd: float = 2.0, seed: int = 1, fit_for=None,
+                z_grid: tuple[list, list] | None = None) -> Case:
+    """``case`` with n samples of the ageing parameters and the cell temperature. With ``z_grid`` = (z_cal values,
+    z_cyc values), every sample draws its exponents uniformly from the grids, and ``fit_for(z_cal, z_cyc)`` gives the
+    cell fit for that pair, from which the rate constants are drawn."""
+    rng = np.random.default_rng(seed)
+    if z_grid is None:
+        p = _draw(fit, n, rng)
+    else:
+        zc = rng.choice(np.asarray(z_grid[0], float), n)
+        zy = rng.choice(np.asarray(z_grid[1], float), n)
+        p = {k: np.empty(n) for k in ("k_cal", "ea_cal", "gamma", "k_cyc", "ea_cyc", "z_cal", "z_cyc")}
+        for pair in sorted(set(zip(zc, zy))):
+            idx = np.flatnonzero((zc == pair[0]) & (zy == pair[1]))
+            for k, v in _draw(fit_for(*pair), len(idx), rng).items():
+                p[k][idx] = v
+    model = replace(case.model, **p, beta=np.full(n, case.model.beta))
     temp = np.asarray(case.temp_c, float) + rng.standard_normal(n) * temp_sd
     return replace(case, model=model, temp_c=temp)
 

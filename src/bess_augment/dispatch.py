@@ -60,7 +60,7 @@ def optimize_day(prices: np.ndarray, p: ArbitrageParams, dt: float = 0.25) -> tu
     eta, P = p.eta, p.power_mw
     e_lo, e_hi = p.energy_mwh * p.soc_lo, p.energy_mwh * p.soc_hi
     e0 = (e_lo + e_hi) / 2
-    ic, idd, ie, iu = 0, n, 2 * n, 3 * n
+    ic, idd, ie = 0, n, 2 * n
     nv = 4 * n
     cost = np.zeros(nv)
     cost[ic:ic + n] = price * dt
@@ -126,7 +126,8 @@ def run_arbitrage(prices: pd.DataFrame, p: ArbitrageParams, jobs: int = 1) -> Pr
     daily = pd.DataFrame({"revenue_pln": [r[0] for r in out], "discharged_mwh": [r[1] for r in out]},
                          index=pd.Index([d for d, _ in groups], name="business_date"))
     scale = 365.0 / len(daily)
-    return ProfileResult(soc=soc, dt_hours=0.25, daily=daily, revenue_per_year=float(daily["revenue_pln"].sum() * scale),
+    return ProfileResult(soc=soc, dt_hours=0.25, daily=daily,
+                         revenue_per_year=float(daily["revenue_pln"].sum() * scale),
                          discharged_per_year=float(daily["discharged_mwh"].sum() * scale))
 
 

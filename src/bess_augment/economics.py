@@ -36,6 +36,7 @@ class Economics:
     om_per_mwh: float                   # PLN per installed MWh-year
     discount_rate: float
     arbitrage_capture: float = 1.0      # share of the perfect-foresight revenue earned
+    dispatch_all: bool = False          # True: all available energy earns revenue (else at most e_op)
 
 
 def interp_revenue(curve: pd.Series | None, duration_h) -> np.ndarray:
@@ -50,14 +51,18 @@ def cashflows(plan: Plan, table: pd.DataFrame, econ: Economics, revenue_curve: p
               revenue_scale: float = 1.0) -> tuple[pd.DataFrame, dict]:
     """Yearly cash flows of a simulated plan (``table`` from :func:`bess_augment.fleet.simulate`).
 
-    ``revenue_curve`` gives the arbitrage revenue of the operating profile by usable duration; ``revenue_scale``
-    rescales it (a restricted operating profile earns a fixed share of the unrestricted one at equal energy).
+    ``revenue_curve`` gives the arbitrage revenue of the operating profile by usable duration (constant beyond its
+    last point); ``revenue_scale`` rescales it (a restricted operating profile earns a fixed share of the unrestricted
+    one at equal energy). The usable energy of a year is the mean of its start and end, capped at the operating energy
+    unless ``econ.dispatch_all``. An action of size zero costs nothing.
     """
     years = table["year"].to_numpy(int)
     disc_end = (1 + econ.discount_rate) ** -years
     disc_start = (1 + econ.discount_rate) ** -(years - 1.0)
     e = econ.energy_cost
-    usable = np.minimum(econ.e_op, (table["avail_start_mwh"] + table["avail_end_mwh"]).to_numpy() / 2)
+    usable = (table["avail_start_mwh"] + table["avail_end_mwh"]).to_numpy() / 2
+    if not econ.dispatch_all:
+        usable = np.minimum(econ.e_op, usable)
     arbitrage = interp_revenue(revenue_curve, usable / econ.power_mw) * econ.power_mw * revenue_scale \
         * econ.arbitrage_capture
     short = table["shortfall_frac"].to_numpy() * econ.obligation_mw
@@ -67,6 +72,8 @@ def cashflows(plan: Plan, table: pd.DataFrame, econ: Economics, revenue_curve: p
     aug = np.zeros(len(years))
     rep = np.zeros(len(years))
     for ev in plan.events:
+        if ev.size <= 0:
+            continue
         i = ev.year - 1
         if ev.kind == "augment":
             aug[i] += ev.size * e[ev.year - 1] * (1 + econ.augment_premium) + econ.augment_fixed * econ.power_mw

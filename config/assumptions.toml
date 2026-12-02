@@ -18,7 +18,8 @@ rte = 0.87                # round-trip efficiency at the connection point, ASSUM
 [profiles.rce_opt]
 kind = "arbitrage"
 label = "RCE arbitrage, no cycle limit"
-durations = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
+# up to 8 h: revenue and cycling of a battery that dispatches all its available energy (overbuild, augmentation)
+durations = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0]
 wear_cost = 1.0            # PLN/MWh discharged, objective only (breaks ties)
 
 [profiles.rce_2c]
@@ -113,6 +114,9 @@ power_usd_per_kw = 215.0
 decline_base = "mid"
 augment_premium = 0.10     # ASSUMPTION; no public figure (Lazard LCOS v10.0 prices augmentation at module cost, no premium)
 augment_fixed_pln_per_mw = 20000.0    # ASSUMPTION: engineering, mobilisation, commissioning, capacity test per event
+# sensitivities of the two unsourced augmentation costs
+augment_premiums = [0.0, 0.25, 0.5, 1.0]
+augment_fixed_values = [0.0, 50000.0, 100000.0]
 module_share = 0.5         # modules as a share of the energy-related cost: BNEF stationary pack 70 USD/kWh in 2025 (S, press release 09.12.2025)
 replace_extra_usd_per_kwh = 15.0      # ASSUMPTION: removal, transport, recycling and labour per kWh replaced
 replace_fixed_pln_per_mw = 20000.0    # ASSUMPTION, as for augmentation
@@ -164,6 +168,34 @@ max_events = 3                         # augmentations searched
 max_replacements = 2
 fixed_augment_years = [6, 12]          # strategy (b) with fixed years
 steps_per_year = 2
+# dispatch of all available energy (overbuild and augmented energy earn revenue) for these profiles; needs their
+# arbitrage profiles up to the longest duration a plan reaches (8 h for rce_opt)
+dispatch_all_profiles = ["rce_opt"]
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Ageing model exponents. The cell data (4 checkups per cell, up to 1 500 cycles and 873 days) cannot pin them down:
+# fitted freely, z_cal = 0.61 +- 0.16 and z_cyc = 0.47 +- 0.20. The central model keeps the usual square root of time
+# for calendar ageing and is linear in cycles (the conservative extrapolation to ~10 000 cycles); the variants below
+# are the sensitivity reported next to the headline numbers.
+# ---------------------------------------------------------------------------------------------------------------------
+[aging]
+z_cal = 0.5
+z_cyc = 1.0
+
+[[aging.variants]]
+name = "z_cyc fitted"                  # 0.47: cycle ageing slows down with cycles (power law)
+z_cal = 0.5
+z_cyc = "fit"
+
+[[aging.variants]]
+name = "z_cal fitted"                  # 0.61
+z_cal = "fit"
+z_cyc = 1.0
+
+[[aging.variants]]
+name = "z_cal 0.75"                    # upper end of one standard error of the free fit
+z_cal = 0.75
+z_cyc = 1.0
 
 [risk]
 samples = 500
@@ -172,3 +204,8 @@ seed = 1
 quantiles = [0.9, 0.95]
 profiles = ["rce_opt", "rce_1c", "reserves"]
 strategies = ["overbuild", "augment_opt"]
+# Monte Carlo with sampled exponents: every sample draws z_cal and z_cyc uniformly from these grids (from the square
+# root of time to the upper end of one standard error of the free fit; from the free fit of the cycle exponent to
+# linear), the rate constants are refitted for that pair and drawn from that fit's covariance
+z_cal_grid = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75]
+z_cyc_grid = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0]

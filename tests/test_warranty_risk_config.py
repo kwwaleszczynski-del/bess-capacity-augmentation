@@ -83,3 +83,40 @@ def test_required_bol_quantiles(mc):
     assert need.shape == (64,) and np.isfinite(need).all()
     assert np.quantile(need, 0.9) > np.quantile(need, 0.5)
     assert central["avail_end_mwh"].iloc[-1] == pytest.approx(2.0, rel=0.1)
+
+
+def test_sampled_exponents(mc):
+    case, _ = mc
+    calls = []
+
+    def fit_for(z_cal, z_cyc):
+        calls.append((z_cal, z_cyc))
+        return fit_cells(z_cal=z_cal, z_cyc=z_cyc)
+
+    grid = ([0.5, 0.75], [0.5, 1.0])
+    s = sample_case(case, fit_cells(), n=40, seed=2, fit_for=fit_for, z_grid=grid)
+    m = s.model
+    assert set(np.unique(m.z_cal)) <= {0.5, 0.75} and set(np.unique(m.z_cyc)) <= {0.5, 1.0}
+    assert len(set(calls)) == len(calls) == len(set(zip(m.z_cal, m.z_cyc)))      # one fit per pair
+    lin = m.z_cyc == 1.0
+    assert np.median(m.k_cyc[~lin]) > 10 * np.median(m.k_cyc[lin])               # rate constants refitted per pair
+    run_fixed(Plan("x", 2.4), s)                                                 # per-sample exponents simulate
+
+
+def test_fixed_exponents_reproduce_previous_draws(mc):
+    case, sampled = mc
+    again = sample_case(case, fit_cells(), n=64, temp_sd=2.0, seed=4)
+    assert np.allclose(again.model.k_cal, sampled.model.k_cal) and np.allclose(again.temp_c, sampled.temp_c)
+
+
+def test_power_cost_follows_price_path():
+    cfg = C.load()
+    L = cfg["capacity_market"]["contract_years"]
+    f = C.cost_factor(cfg, L)
+    e = C.economics_for(cfg, 1.0, 2.0, L)
+    c = cfg["costs"]
+    assert e.power_cost == pytest.approx(c["power_usd_per_kw"] * c["fx_usd_pln"] * 1000 * f[0])
+    assert e.energy_cost[0] == pytest.approx(c["energy_usd_per_kwh"] * c["fx_usd_pln"] * 1000 * f[0])
+    assert C.economics_for(cfg, 1.0, 2.0, L, augment_premium=0.5).augment_premium == 0.5
+    v = C.exponent_variants(cfg)
+    assert v["central"] == (0.5, 1.0) and v["z_cyc fitted"] == (0.5, None)

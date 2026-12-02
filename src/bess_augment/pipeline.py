@@ -9,19 +9,20 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from bess_augment import config as C
-from bess_augment.aging import AgingModel, Stress, profile_stress
+from bess_augment.aging import AgingModel, Stress, fit_cells, load_cells, profile_stress
 from bess_augment.dispatch import ArbitrageParams, ProfileResult, ReserveParams, reserve_profile, run_arbitrage
 from bess_augment.economics import Economics, cashflows
 from bess_augment.fleet import Case, Event, Plan, simulate
 from bess_augment.risk import required_bol, run_adaptive, run_fixed, sample_case, sample_table, summarize
-from bess_augment.strategies import bridge_plan, search
+from bess_augment.strategies import best_per_count, bridge_plan, optimise_sizes, search
 from bess_augment.warranty import check
 
 log = logging.getLogger(__name__)
@@ -131,12 +132,22 @@ class Task:
     cfg: dict
     scenarios: dict                 # label -> Economics (first = base)
     full: bool = True               # search the schedules (False: compliance years only)
+    dispatch: str = "nominal"       # "nominal" (fixed product) or "available" (all available energy dispatched)
+    stress_grid: tuple = ()         # ((duration_h, Stress), ...) for dispatch = "available"
+    capture_rates: tuple = ()       # re-optimise the free-size plans at these capture rates
 
 
-def make_case(cfg: dict, model: AgingModel, stress: Stress, duration: float, temp_c: float) -> Case:
+def make_case(cfg: dict, model: AgingModel, stress: Stress, duration: float, temp_c: float,
+              dispatch: str = "nominal", stress_grid: tuple = ()) -> Case:
     p = cfg["battery"]["power_mw"]
     return Case(model, stress, temp_c, e_op=p * duration, e_req=C.requirement_mwh(cfg, p, duration),
-                years=cfg["capacity_market"]["contract_years"], steps_per_year=cfg["analysis"]["steps_per_year"])
+                years=cfg["capacity_market"]["contract_years"], steps_per_year=cfg["analysis"]["steps_per_year"],
+                dispatch=dispatch, power_mw=p, stress_grid=stress_grid)
+
+
+def stress_grid(stress: dict, profile: str) -> tuple:
+    """((duration_h, Stress), ...) of every duration a profile was solved for, sorted."""
+    return tuple(sorted(((d, s) for (n, d), s in stress.items() if n == profile), key=lambda t: t[0]))
 
 
 def compliance_years(case: Case, margins: list[float]) -> list[dict]:
@@ -152,12 +163,14 @@ def compliance_years(case: Case, margins: list[float]) -> list[dict]:
 
 def run_task(task: Task) -> dict:
     cfg, a = task.cfg, task.cfg["analysis"]
-    case = make_case(cfg, task.model, task.stress, task.duration, task.temp_c)
-    key = {"duration_h": task.duration, "profile": task.profile, "temp_c": task.temp_c}
+    case = make_case(cfg, task.model, task.stress, task.duration, task.temp_c, task.dispatch, task.stress_grid)
+    key = {"duration_h": task.duration, "profile": task.profile, "temp_c": task.temp_c, "dispatch": task.dispatch}
     base = Plan("none", case.e_op)
-    path0 = simulate(base, case).assign(**key)
-    comp = [dict(key, **r) for r in compliance_years(case, a["bol_margins"])]
-    out = {"soh_path": path0, "compliance": pd.DataFrame(comp)}
+    out = {}
+    if task.dispatch == "nominal":
+        key0 = {k: v for k, v in key.items() if k != "dispatch"}
+        out["soh_path"] = simulate(base, case).assign(**key0)
+        out["compliance"] = pd.DataFrame([dict(key0, **r) for r in compliance_years(case, a["bol_margins"])])
     if not task.full:
         return out
 
@@ -173,16 +186,31 @@ def run_task(task: Task) -> dict:
     def npv(plan: Plan, econ: Economics = base_econ) -> float:
         return cashflows(plan, table(plan), econ, task.curve, task.revenue_scale)[1]["npv"]
 
-    aug = [p for _, p in search(case, npv, "augment", a["max_events"], min_bol=case.e_op)]
+    aug_ranked = search(case, npv, "augment", a["max_events"], min_bol=case.e_op)
+    aug = [p for _, p in aug_ranked]
     rep = [p for _, p in search(case, npv, "replace", a["max_replacements"], min_bol=case.e_op)]
     fixed = bridge_plan(case, a["fixed_augment_years"], "augment")
     candidates = {"none": [base], "overbuild": [p for p in aug if not p.events][:1],
                   "augment_fix": [fixed] if fixed else [], "augment_opt": [p for p in aug if p.events],
                   "replace_opt": [p for p in rep if p.events]}
+
+    # sizes up to 3 x the requirement; when all energy is dispatched, up to the longest duration with a profile
+    hi_factor = task.stress_grid[-1][0] * case.power_mw / case.e_req if task.dispatch == "available" else 3.0
+
+    def free_plans(econ: Economics) -> dict:
+        """NPV-optimal sizes with shortfall allowed (see :func:`bess_augment.strategies.optimise_sizes`)."""
+        def value(plan: Plan) -> float:
+            return cashflows(plan, simulate(plan, case), econ, task.curve, task.revenue_scale)[1]["npv"]
+        starts = best_per_count(aug_ranked, a["max_events"])
+        groups = {"overbuild_npv": [p for p in starts if not p.events], "augment_npv": [p for p in starts if p.events]}
+        return {k: optimise_sizes(case, value, s, hi_factor=hi_factor)[1] for k, s in groups.items() if s}
+
+    free = free_plans(base_econ)
     w = C.warranty_from(cfg)
     rows, paths, best_plans = [], [], {}
     for label, econ in task.scenarios.items():
-        for strat, plans in candidates.items():
+        cands = dict(candidates, **{k: [p] for k, p in free.items()}) if label == "base" else candidates
+        for strat, plans in cands.items():
             if not plans:
                 continue
             vals = [cashflows(p, table(p), econ, task.curve, task.revenue_scale) for p in plans]
@@ -191,24 +219,42 @@ def run_task(task: Task) -> dict:
             wc = check(w, task.discharged_per_year, plan.bol_mwh, cfg["battery"]["power_mw"], task.temp_c,
                        table(plan)["soh_initial_modules"], task.stress.mean_soc)
             rows.append(dict(key, scenario=label, strategy=strat, plan=plan.label(), bol_mwh=plan.bol_mwh,
-                             n_events=len(plan.events), added_mwh=sum(e.size for e in plan.events if e.kind == "augment"),
-                             warranty_break_year=wc["break_year"], **pv))
+                             n_events=len(plan.events),
+                             added_mwh=sum(e.size for e in plan.events if e.kind == "augment"),
+                             warranty_break_year=wc["break_year"] if task.dispatch == "nominal" else np.nan,
+                             **pv))
             if label == "base":
                 best_plans[strat] = plan
                 paths.append(table(plan).assign(strategy=strat, **key).merge(cf, on="year"))
     out["strategies"] = pd.DataFrame(rows)
     out["paths"] = pd.concat(paths, ignore_index=True)
-    out["plans"] = {(task.duration, task.profile, task.temp_c): best_plans}
-    grid = [(p.events[0].year, p.events[1].year, npv(p)) for p in aug if len(p.events) == 2]
-    out["schedule_grid"] = pd.DataFrame(grid, columns=["year_1", "year_2", "npv"]).groupby(
-        ["year_1", "year_2"], as_index=False)["npv"].max().assign(**key)
+    if task.dispatch == "nominal":
+        out["plans"] = {(task.duration, task.profile, task.temp_c): best_plans}
+        grid = [(p.events[0].year, p.events[1].year, npv(p)) for p in aug if len(p.events) == 2]
+        out["schedule_grid"] = pd.DataFrame(grid, columns=["year_1", "year_2", "npv"]).groupby(
+            ["year_1", "year_2"], as_index=False)["npv"].max().assign(**key0)
+    capture = []
+    for c in task.capture_rates:
+        econ_c = replace(base_econ, arbitrage_capture=c)
+        for strat, plan in free_plans(econ_c).items():
+            cf, pv = cashflows(plan, table(plan), econ_c, task.curve, task.revenue_scale)
+            capture.append(dict(key, capture_rate=c, strategy=strat, plan=plan.label(), **pv))
+    if capture:
+        out["capture_free"] = pd.DataFrame(capture)
     return out
 
 
-def _scenarios(cfg: dict, duration: float, sensitivity: bool) -> dict:
+def _scenarios(cfg: dict, duration: float, sensitivity: bool, dispatch_all: bool = False) -> dict:
     p, L = cfg["battery"]["power_mw"], cfg["capacity_market"]["contract_years"]
-    out = {"base": C.economics_for(cfg, p, duration, L)}
+    out = {"base": C.economics_for(cfg, p, duration, L, dispatch_all=dispatch_all)}
     if sensitivity:
+        c = cfg["costs"]
+        for x in c["augment_premiums"]:
+            if x != c["augment_premium"]:
+                out[f"premium_{x:.0%}"] = C.economics_for(cfg, p, duration, L, augment_premium=x)
+        for x in c["augment_fixed_values"]:
+            if x != c["augment_fixed_pln_per_mw"]:
+                out[f"eventcost_{x / 1000:.0f}k"] = C.economics_for(cfg, p, duration, L, augment_fixed=x)
         for d in cfg["costs"]["decline"]:
             if d != cfg["costs"]["decline_base"]:
                 out[f"decline_{d}"] = C.economics_for(cfg, p, duration, L, decline=d)
@@ -234,7 +280,14 @@ def analyse(cfg: dict, profiles: dict, model: AgingModel, jobs: int = 1) -> dict
             full = name in a["strategy_profiles"] and (t == a["temp_c"] or name == a["base_profile"])
             sens = name == a["base_profile"] and t == a["temp_c"]
             tasks.append(Task(d, name, t, model, s, curve, scale, profiles[(name, d)].discharged_per_year, cfg,
-                              _scenarios(cfg, d, sens), full))
+                              _scenarios(cfg, d, sens), full,
+                              capture_rates=tuple(cfg["economics"]["capture_rates"]) if sens else ()))
+            if name in a["dispatch_all_profiles"] and t == a["temp_c"]:
+                tasks.append(Task(d, name, t, model, s, revenue_curve(profiles, name), 1.0,
+                                  profiles[(name, d)].discharged_per_year, cfg,
+                                  _scenarios(cfg, d, False, dispatch_all=True), True, "available",
+                                  stress_grid(st, name)))
+    tasks.sort(key=lambda t: not t.full)                 # long tasks first
     log.info("%d tasks (%d with strategy search)", len(tasks), sum(t.full for t in tasks))
     if jobs > 1:
         with ProcessPoolExecutor(jobs) as ex:
@@ -242,7 +295,7 @@ def analyse(cfg: dict, profiles: dict, model: AgingModel, jobs: int = 1) -> dict
     else:
         results = [run_task(t) for t in tasks]
     out = {}
-    for k in ("soh_path", "compliance", "strategies", "paths", "schedule_grid"):
+    for k in ("soh_path", "compliance", "strategies", "paths", "schedule_grid", "capture_free"):
         parts = [r[k] for r in results if k in r]
         out[k] = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
     out["plans"] = {}
@@ -258,7 +311,8 @@ def add_restrict(cfg: dict, strat: pd.DataFrame) -> pd.DataFrame:
     a = cfg["analysis"]
     extra = []
     for name in a["restricted_profiles"]:
-        r = strat[(strat["profile"] == name) & (strat["strategy"].isin(["overbuild", "augment_opt", "replace_opt"]))]
+        r = strat[(strat["profile"] == name) & (strat["dispatch"] == "nominal")
+                  & (strat["strategy"].isin(["overbuild", "augment_opt", "replace_opt"]))]
         if r.empty:
             continue
         best = r.loc[r.groupby(["duration_h", "temp_c", "scenario"])["npv"].idxmax()].copy()
@@ -268,32 +322,113 @@ def add_restrict(cfg: dict, strat: pd.DataFrame) -> pd.DataFrame:
         best["profile"] = a["base_profile"]
         extra.append(best)
     out = pd.concat([strat] + extra, ignore_index=True)
-    keys = ["duration_h", "profile", "temp_c", "scenario"]
+    keys = ["duration_h", "profile", "temp_c", "scenario", "dispatch"]
     out["npv_vs_best"] = out["npv"] - out.groupby(keys)["npv"].transform("max")
     return out
 
 
-def capture_sensitivity(cfg: dict, strat: pd.DataFrame) -> pd.DataFrame:
-    """Every strategy of the base profile (base case and temperature) at the capture rates of
+def capture_sensitivity(cfg: dict, strat: pd.DataFrame, free: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Every strategy of the base profile (base case and temperature, fixed product) at the capture rates of
     ``cfg['economics']['capture_rates']``. Arbitrage revenue is the only cash flow proportional to the capture rate,
-    so NPV(c) = NPV(c0) + (c / c0 - 1) PV_arbitrage(c0). Each strategy keeps the plan chosen at the base rate c0:
-    a compliant plan of a battery of up to 4 h always has its operating energy available (the requirement), so all
-    compliant plans of a profile earn the same revenue and their ranking does not depend on the rate."""
+    so NPV(c) = NPV(c0) + (c / c0 - 1) PV_arbitrage(c0) for a plan that is kept. The compliant strategies keep the plan
+    chosen at the base rate c0: a compliant plan of a battery of up to 4 h always has its operating energy available
+    (the requirement), so all compliant plans of a profile earn the same revenue and their ranking does not depend on
+    the rate. The free-size plans (``free``, from :func:`run_task`) are re-optimised at every rate."""
     a, e = cfg["analysis"], cfg["economics"]
     s = strat[(strat["profile"] == a["base_profile"]) & (strat["temp_c"] == a["temp_c"])
-              & (strat["scenario"] == "base")]
+              & (strat["scenario"] == "base") & (strat["dispatch"] == "nominal")
+              & ~strat["strategy"].isin(["overbuild_npv", "augment_npv"])]
     parts = []
     for c in e["capture_rates"]:
         f = c / e["arbitrage_capture"]
         parts.append(pd.DataFrame({"capture_rate": c, "duration_h": s["duration_h"], "strategy": s["strategy"],
                                    "plan": s["plan"], "pv_arbitrage": s["pv_arbitrage"] * f,
-                                   "npv": s["npv"] + (f - 1) * s["pv_arbitrage"]}))
+                                   "npv": s["npv"] + (f - 1) * s["pv_arbitrage"],
+                                   "shortfall_mw_years": s["shortfall_mw_years"]}))
+    if free is not None and not free.empty:
+        f = free[free["dispatch"] == "nominal"]
+        parts.append(f[["capture_rate", "duration_h", "strategy", "plan", "pv_arbitrage", "npv",
+                        "shortfall_mw_years"]])
     out = pd.concat(parts, ignore_index=True)
     keys = [out["capture_rate"], out["duration_h"]]
     aug = out["npv"].where(out["strategy"] == "augment_opt")
     out["npv_vs_augment_opt"] = out["npv"] - aug.groupby(keys).transform("max")
     out["npv_vs_best"] = out["npv"] - out["npv"].groupby(keys).transform("max")
     return out
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Ageing-model exponents
+# ---------------------------------------------------------------------------------------------------------------------
+
+@lru_cache(maxsize=None)
+def fit_for(z_cal: float | None, z_cyc: float | None) -> dict:
+    """Cell fit with the given exponents (None: fitted), cached."""
+    return fit_cells(z_cal=z_cal, z_cyc=z_cyc)
+
+
+def _soh_path(case: Case, **key) -> pd.DataFrame:
+    """State of health of a battery built to its nominal energy, by contract year."""
+    t = simulate(Plan("x", case.e_op), case)
+    return pd.DataFrame(dict(key, year=np.r_[0, t["year"]], soh=np.r_[1.0, t["soh_initial_modules"]]))
+
+
+def _exponent_task(args) -> tuple[list[dict], list[pd.DataFrame]]:
+    cfg, name, z, stress, curves = args
+    a = cfg["analysis"]
+    fit = fit_for(*z)
+    m = fit["model"]
+    rows, paths = [], []
+    for (d, s), (curve, scale) in zip(stress, curves):
+        case = make_case(cfg, m, s, d, a["temp_c"])
+        econ = C.economics_for(cfg, cfg["battery"]["power_mw"], d, case.years)
+
+        def npv(plan: Plan, case=case, econ=econ, curve=curve, scale=scale) -> float:
+            return cashflows(plan, simulate(plan, case), econ, curve, scale)[1]["npv"]
+
+        ranked = search(case, npv, "augment", a["max_events"], min_bol=case.e_op)
+        ob = next((v, p) for v, p in ranked if not p.events)
+        aug = next((v, p) for v, p in ranked if p.events)
+        comp = {f"first_short_year_{mm:.0%}": r["first_short_year"]
+                for mm, r in zip(a["bol_margins"], compliance_years(case, a["bol_margins"]))}
+        path = _soh_path(case, variant=name, duration_h=d)
+        rows.append(dict(variant=name, z_cal=m.z_cal, z_cyc=m.z_cyc, duration_h=d,
+                         rmse_calendar_pct=fit["calendar"].rmse_pct, rmse_cycle_pct=fit["cycle"].rmse_pct,
+                         soh_17=float(path["soh"].iloc[-1]), **comp, overbuild_mwh=ob[1].bol_mwh,
+                         augment_plan=aug[1].label(), augment_added_mwh=sum(e.size for e in aug[1].events),
+                         npv_augment=aug[0], npv_overbuild_vs_augment=ob[0] - aug[0],
+                         best_compliant=ranked[0][1].label()))
+        paths.append(path)
+    return rows, paths
+
+
+def exponent_sensitivity(cfg: dict, stress: dict, curves: dict, jobs: int = 1) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Headline numbers of the base profile and temperature (fixed product) for every exponent variant of the
+    config, and the state of health when each of the twelve cells is left out of the fit (central exponents).
+    Returns the table and the state of health by contract year of every variant and left-out cell."""
+    a = cfg["analysis"]
+    durs = cfg["battery"]["durations_h"]
+    st = [(d, stress[(a["base_profile"], d)]) for d in durs]
+    cv = [curves[(a["base_profile"], d)] for d in durs]
+    args = [(cfg, name, z, st, cv) for name, z in C.exponent_variants(cfg).items()]
+    if jobs > 1:
+        with ProcessPoolExecutor(min(jobs, len(args))) as ex:
+            parts = list(ex.map(_exponent_task, args))
+    else:
+        parts = [_exponent_task(x) for x in args]
+    rows = [r for p in parts for r in p[0]]
+    paths = [q for p in parts for q in p[1]]
+    cells = load_cells()
+    zc, zy = C.exponent_variants(cfg)["central"]
+    for cell in cells["cell"].unique():
+        m = fit_cells(cells[cells["cell"] != cell], z_cal=zc, z_cyc=zy)["model"]
+        for d, s in st:
+            path = _soh_path(make_case(cfg, m, s, d, a["temp_c"]), variant=f"without {cell}", duration_h=d)
+            rows.append(dict(variant=f"without {cell}", z_cal=zc, z_cyc=zy, duration_h=d,
+                             left_out_mode=cells.loc[cells["cell"] == cell, "mode"].iloc[0],
+                             soh_17=float(path["soh"].iloc[-1])))
+            paths.append(path)
+    return pd.DataFrame(rows), pd.concat(paths, ignore_index=True)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -319,9 +454,10 @@ def _band(res: dict, **key) -> pd.DataFrame:
 
 
 def risk(cfg: dict, fit: dict, stress: dict, plans: dict, curves: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Monte Carlo of the ageing parameters at the base temperature: risk of the central designs (fixed sizes), and
-    designs for a given probability of compliance (overbuild sized at a quantile of the required energy; for
-    augmentation the first segment at that quantile and later actions sized adaptively)."""
+    """Monte Carlo of the ageing model at the base temperature, once with the exponents of the central model and once
+    with sampled exponents: risk of the central designs (fixed sizes), and designs for a given probability of
+    compliance (overbuild sized at a quantile of the required energy; for augmentation the first segment at that
+    quantile and later actions sized adaptively)."""
     r, a = cfg["risk"], cfg["analysis"]
     rows, bands = [], []
     for name in r["profiles"]:
@@ -330,37 +466,42 @@ def risk(cfg: dict, fit: dict, stress: dict, plans: dict, curves: dict) -> tuple
             if key not in plans:
                 continue
             case = make_case(cfg, fit["model"], stress[(name, d)], d, a["temp_c"])
-            mc = sample_case(case, fit, r["samples"], r["temp_sd_c"], r["seed"])
             econ = C.economics_for(cfg, cfg["battery"]["power_mw"], d, case.years)
             curve, scale = curves[(name, d)]
-            for strat in r["strategies"]:
-                plan = plans[key].get(strat)
-                if plan is None:
-                    continue
-                tag = dict(duration_h=d, profile=name, strategy=strat)
-                res = run_fixed(plan, mc)
-                sizes = np.array([[e.size] * r["samples"] for e in plan.events], float).reshape(len(plan.events),
-                                                                                              r["samples"])
-                v = _mc_values(plan, sizes, plan.bol_mwh, res, econ, curve, scale)
-                rows.append(dict(tag, design="central (P50), fixed sizes", bol_mwh=plan.bol_mwh, **summarize(res),
-                                 mean_npv=float(v[:, 0].mean()), mean_pv_battery_capex=float(v[:, 1].mean())))
-                bands.append(_band(res, design="central", **tag))
-                first = plan.events[0].year if plan.events else case.years + 1
-                need = required_bol(mc, first, case.e_op, 4 * case.e_req)
-                for q in r["quantiles"]:
-                    bol_q = float(np.quantile(need, q))
-                    if plan.events:
-                        res_q, sizes_q = run_adaptive(plan, mc, bol=bol_q)
-                        design = f"P{q * 100:.0f} first segment, adaptive sizes"
-                    else:
-                        res_q, sizes_q = run_fixed(Plan(plan.name, bol_q), mc), np.empty((0, r["samples"]))
-                        design = f"P{q * 100:.0f} overbuild"
-                    v = _mc_values(plan, sizes_q, bol_q, res_q, econ, curve, scale)
-                    rows.append(dict(tag, design=design, bol_mwh=bol_q, **summarize(res_q),
-                                     mean_npv=float(v[:, 0].mean()), mean_pv_battery_capex=float(v[:, 1].mean())))
-                    bands.append(_band(res_q, design=f"P{q * 100:.0f}", **tag))
+            for exps in ("fixed", "sampled"):
+                z_grid = (r["z_cal_grid"], r["z_cyc_grid"]) if exps == "sampled" else None
+                mc = sample_case(case, fit, r["samples"], r["temp_sd_c"], r["seed"], fit_for=fit_for, z_grid=z_grid)
+                for strat in r["strategies"]:
+                    plan = plans[key].get(strat)
+                    if plan is not None:
+                        tag = dict(duration_h=d, profile=name, strategy=strat, exponents=exps)
+                        _risk_plan(r, plan, case, mc, econ, curve, scale, tag, rows, bands)
             log.info("risk %s %g h done", name, d)
     return pd.DataFrame(rows), pd.concat(bands, ignore_index=True)
+
+
+def _risk_plan(r: dict, plan: Plan, case: Case, mc: Case, econ: Economics, curve, scale, tag: dict, rows: list,
+               bands: list) -> None:
+    res = run_fixed(plan, mc)
+    sizes = np.array([[e.size] * r["samples"] for e in plan.events], float).reshape(len(plan.events), r["samples"])
+    v = _mc_values(plan, sizes, plan.bol_mwh, res, econ, curve, scale)
+    rows.append(dict(tag, design="central (P50), fixed sizes", bol_mwh=plan.bol_mwh, **summarize(res),
+                     mean_npv=float(v[:, 0].mean()), mean_pv_battery_capex=float(v[:, 1].mean())))
+    bands.append(_band(res, design="central", **tag))
+    first = plan.events[0].year if plan.events else case.years + 1
+    need = required_bol(mc, first, case.e_op, 4 * case.e_req)
+    for q in r["quantiles"]:
+        bol_q = float(np.quantile(need, q))
+        if plan.events:
+            res_q, sizes_q = run_adaptive(plan, mc, bol=bol_q)
+            design = f"P{q * 100:.0f} first segment, adaptive sizes"
+        else:
+            res_q, sizes_q = run_fixed(Plan(plan.name, bol_q), mc), np.empty((0, r["samples"]))
+            design = f"P{q * 100:.0f} overbuild"
+        v = _mc_values(plan, sizes_q, bol_q, res_q, econ, curve, scale)
+        rows.append(dict(tag, design=design, bol_mwh=bol_q, **summarize(res_q),
+                         mean_npv=float(v[:, 0].mean()), mean_pv_battery_capex=float(v[:, 1].mean())))
+        bands.append(_band(res_q, design=f"P{q * 100:.0f}", **tag))
 
 
 def warranty_table(cfg: dict, profiles: dict, stress: dict, paths: pd.DataFrame) -> pd.DataFrame:

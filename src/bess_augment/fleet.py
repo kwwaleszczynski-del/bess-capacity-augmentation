@@ -1,11 +1,17 @@
 """Available energy of a battery made of cohorts of modules (initial build, augmentations, replacements).
 
-Every cohort keeps its own ageing state: calendar time since installation and the cycles it has seen. The battery
-is operated as a fixed product (constant-energy operation): the energy management system dispatches an operating
-energy ``e_op`` (MWh at the connection point), and any installed energy above it is headroom. All cohorts share the
-relative state of charge, so with available energy E the cells see the operating profile compressed by
-r = min(1, e_op / E) around 50 % SoC: cycle depths times r and SoC levels (1 - r) / 2 + r * SoC. Headroom therefore
-both keeps the energy above the requirement and slows the ageing (shallower cycles, mid-range SoC).
+Every cohort keeps its own ageing state: calendar time since installation and the cycles it has seen. Two ways of
+operating the battery:
+
+* ``dispatch = "nominal"`` (fixed product, constant-energy operation): the energy management system dispatches an
+  operating energy ``e_op`` (MWh at the connection point), and any installed energy above it is headroom that earns
+  nothing. All cohorts share the relative state of charge, so with available energy E the cells see the operating
+  profile compressed by r = min(1, e_op / E) around 50 % SoC: cycle depths times r and SoC levels
+  (1 - r) / 2 + r * SoC. Headroom therefore both keeps the energy above the requirement and slows the ageing.
+* ``dispatch = "available"``: all available energy is dispatched, so a battery with E MWh and P MW operates as a
+  battery of E / P hours. Its cells cycle at the full depth of the profile optimised for that duration
+  (``stress_grid``: profiles at several durations, interpolated linearly in the duration), and the extra energy earns
+  the revenue of the longer battery (:mod:`bess_augment.economics`).
 
 Each ageing term is accumulated per cohort in virtual time (exact for the power laws of :mod:`bess_augment.aging`).
 All state arrays carry a leading batch dimension B, so one call simulates many candidate sizes or Monte Carlo
@@ -41,6 +47,9 @@ class Case:
     e_req: float                   # energy the capacity obligation requires, MWh
     years: int                     # contract length (delivery years 1..years)
     steps_per_year: int = 2
+    dispatch: str = "nominal"      # "nominal" (fixed product) or "available" (all available energy dispatched)
+    power_mw: float = 1.0
+    stress_grid: tuple = ()        # ((duration_h, Stress), ...) sorted, for dispatch = "available"
 
     def tiled(self, g: int) -> "Case":
         """Repeat every per-sample parameter g times (sample-major), for a batch of g candidates per sample."""
@@ -99,26 +108,50 @@ class Fleet:
         return out.augment(new)
 
 
+def _calendar_rate(stress: Stress, k_cal, gamma, z_cal, r) -> np.ndarray:
+    """Rate of Q_cal ** (1 / z_cal) per day for a profile compressed by r around 50 % SoC (per batch element)."""
+    levels = (1 - r)[:, None] / 2 + r[:, None] * stress.levels[None, :]
+    k = k_cal * np.exp(gamma * (levels - 0.5))
+    return (stress.weights[None, :] * k ** (1 / z_cal)).sum(1)
+
+
 def advance(fleet: Fleet, case: Case, n_years: int = 1) -> np.ndarray:
     """Operate ``n_years`` in place; returns the available energy at the end of every year, shape (n_years, B)."""
     m, s = case.model, case.stress
+    b = fleet.batch
     dt = 1.0 / case.steps_per_year
-    z_cal, z_cyc = _col(m.z_cal), _col(m.z_cyc)
+    z_cal = _col(m.z_cal)
+    beta = np.asarray(m.beta, float)
     k_cyc = np.asarray(m.k_cyc, float) * arrhenius(case.temp_c, m.ea_cyc)
-    neq_full = s.n_eq_per_year(np.asarray(m.beta, float))                       # at r = 1
+    k_cyc_v = k_cyc ** (1 / np.asarray(m.z_cyc, float))                         # virtual-time rate per cycle
     k_cal = _col(np.asarray(m.k_cal, float) * arrhenius(case.temp_c, m.ea_cal))
     gamma = _col(m.gamma)
-    out = np.empty((n_years, fleet.batch))
+    ones = np.ones(b)
+    if case.dispatch == "available":                                              # rates at every grid duration
+        durs = np.array([d for d, _ in case.stress_grid], float)
+        neq_grid = np.array([g.n_eq_per_year(beta) * ones for _, g in case.stress_grid])           # (J, B)
+        cal_grid = np.array([_calendar_rate(g, k_cal, gamma, z_cal, ones) for _, g in case.stress_grid])
+    elif case.dispatch == "nominal":
+        neq_full = s.n_eq_per_year(beta)                                          # at r = 1
+    else:
+        raise ValueError(case.dispatch)
+    out = np.empty((n_years, b))
+    cols = np.arange(b)
     for y in range(n_years):
         for _ in range(case.steps_per_year):
             avail = fleet.available(m)
-            r = np.clip(case.e_op / np.maximum(avail, 1e-12), 0.0, 1.0)
-            levels = (1 - r)[:, None] / 2 + r[:, None] * s.levels[None, :]
-            k = k_cal * np.exp(gamma * (levels - 0.5))
-            rate_cal = (s.weights[None, :] * k ** (1 / z_cal)).sum(1)               # per day
-            neq = neq_full * r ** np.asarray(m.beta, float) * dt
+            if case.dispatch == "available":
+                d = avail / case.power_mw
+                j = np.clip(np.searchsorted(durs, d) - 1, 0, len(durs) - 2)
+                w = np.clip((d - durs[j]) / (durs[j + 1] - durs[j]), 0.0, 1.0)
+                rate_cal = (1 - w) * cal_grid[j, cols] + w * cal_grid[j + 1, cols]
+                neq = ((1 - w) * neq_grid[j, cols] + w * neq_grid[j + 1, cols]) * dt
+            else:
+                r = np.clip(case.e_op / np.maximum(avail, 1e-12), 0.0, 1.0)
+                rate_cal = _calendar_rate(s, k_cal, gamma, z_cal, r)              # per day
+                neq = neq_full * r ** beta * dt
             fleet.a_cal += (rate_cal * 365.25 * dt)[:, None]
-            fleet.a_cyc += (k_cyc ** (1 / np.asarray(m.z_cyc, float)) * neq)[:, None]
+            fleet.a_cyc += (k_cyc_v * neq)[:, None]
         out[y] = fleet.available(m)
         fleet.year += 1
     return out

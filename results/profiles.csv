@@ -6,6 +6,14 @@ rce_opt,"RCE arbitrage, no cycle limit",2.5,5.2936e+05,1525.1,1.6713,654.01,0.49
 rce_opt,"RCE arbitrage, no cycle limit",3,5.977e+05,1706.9,1.5589,609.99,0.5033,0.064559,0.75265
 rce_opt,"RCE arbitrage, no cycle limit",3.5,6.5733e+05,1849,1.4474,566.37,0.5102,0.061935,0.73366
 rce_opt,"RCE arbitrage, no cycle limit",4,7.108e+05,1968.4,1.3482,527.57,0.51639,0.055964,0.73138
+rce_opt,"RCE arbitrage, no cycle limit",4.5,7.5904e+05,2071.3,1.2611,493.47,0.52225,0.051815,0.70601
+rce_opt,"RCE arbitrage, no cycle limit",5,8.0258e+05,2165.5,1.1866,464.32,0.52912,0.0649,0.71813
+rce_opt,"RCE arbitrage, no cycle limit",5.5,8.4149e+05,2254.2,1.1229,439.4,0.53541,0.060927,0.70652
+rce_opt,"RCE arbitrage, no cycle limit",6,8.75e+05,2343,1.0699,418.65,0.54155,0.058281,0.71649
+rce_opt,"RCE arbitrage, no cycle limit",6.5,9.0362e+05,2427.5,1.0232,400.38,0.54817,0.050634,0.70623
+rce_opt,"RCE arbitrage, no cycle limit",7,9.2742e+05,2509.6,0.98224,384.36,0.55566,0.055335,0.68135
+rce_opt,"RCE arbitrage, no cycle limit",7.5,9.4696e+05,2589.4,0.9459,370.14,0.56292,0.046387,0.6725
+rce_opt,"RCE arbitrage, no cycle limit",8,9.6251e+05,2652.8,0.90851,355.51,0.57072,0.041293,0.64063
 rce_2c,"RCE arbitrage, max 2 cycles/day",1,2.508e+05,652.81,1.7885,699.86,0.47952,0.030673,0.79012
 rce_2c,"RCE arbitrage, max 2 cycles/day",1.5,3.5585e+05,961.08,1.7554,686.91,0.48615,0.07957,0.78335
 rce_2c,"RCE arbitrage, max 2 cycles/day",2,4.4867e+05,1246.6,1.7077,668.25,0.49131,0.070021,0.79554

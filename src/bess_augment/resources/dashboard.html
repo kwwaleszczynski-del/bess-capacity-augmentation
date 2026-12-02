@@ -56,18 +56,22 @@
   <h1>Keeping an ageing battery in the Polish capacity market</h1>
   <p class="lede">A 1 MW lithium iron phosphate battery with a capacity-market contract loses energy as it ages. The
     charts show when its available energy falls below what the obligation requires and what each way of keeping it
-    there costs: overbuild at the start, augmentation, restricted operation or module replacement. Ageing model fitted
-    to open cell data, arbitrage revenue from PSE RCE prices (Oct 2025 - Sep 2026). Not investment or legal advice.</p>
+    there costs: overbuild at the start, augmentation, restricted operation or module replacement. Two ways to operate
+    it: as a fixed product (the energy above nominal is headroom that earns nothing) or dispatching all the energy it
+    has (base profile and temperature only). Ageing model fitted to open cell data (the result depends strongly on its
+    exponents, see the README), arbitrage revenue from PSE RCE prices (Oct 2025 - Sep 2026). Not investment or legal
+    advice.</p>
   <div class="filters">
     <label>Battery<select id="dur"></select></label>
     <label>Operating profile<select id="prof"></select></label>
     <label>Cell temperature<select id="temp"></select></label>
+    <label>Energy dispatched<select id="disp"></select></label>
     <label>Strategy<select id="strat"></select></label>
   </div>
   <div class="tiles" id="tiles"></div>
   <div class="grid">
     <div class="card"><h2>Available energy against the requirement</h2><div id="energy" class="plot"></div></div>
-    <div class="card"><h2>NPV of each strategy against the cheapest</h2><div id="npv" class="plot"></div></div>
+    <div class="card"><h2>NPV of each strategy against the highest</h2><div id="npv" class="plot"></div></div>
     <div class="card"><h2>State of health of the initial modules</h2><div id="soh" class="plot"></div></div>
     <div class="card"><h2>Cash flows of the selected strategy</h2><div id="cf" class="plot"></div></div>
     <div class="card wide"><h2>Strategies</h2><div id="table" style="overflow-x: auto"></div></div>
@@ -80,13 +84,15 @@ const $ = id => document.getElementById(id);
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const fmt = (v, d = 0) => v.toLocaleString("en-US", {maximumFractionDigits: d, minimumFractionDigits: d});
 const ORDER = ["none", "overbuild", "augment_fix", "augment_opt", "replace_opt", "restrict_rce_2c", "restrict_rce_1c",
-               "restrict_rce_w10", "restrict_rce_w20"];
+               "restrict_rce_w10", "restrict_rce_w20", "overbuild_npv", "augment_npv"];
+const FREE = new Set(DATA.free);
 
 function fill(sel, items, value) {
   sel.innerHTML = items.map(([v, t]) => `<option value="${v}">${t}</option>`).join("");
   if (value !== undefined && items.some(([v]) => String(v) === String(value))) sel.value = value;
 }
-function key() { return `${$("dur").value}|${$("prof").value}|${$("temp").value}`; }
+function base() { return `${$("dur").value}|${$("prof").value}|${$("temp").value}`; }
+function key() { return base() + ($("disp").value === "available" ? "|available" : ""); }
 function layout(extra) {
   return Object.assign({
     paper_bgcolor: css("--surface"), plot_bgcolor: css("--surface"), margin: {l: 52, r: 12, t: 8, b: 44},
@@ -101,17 +107,19 @@ function init() {
   fill($("dur"), DATA.durations.map(d => [d, `1 MW, ${d} h`]), 2);
   fill($("prof"), Object.entries(DATA.profiles), "rce_opt");
   fill($("temp"), DATA.temps.map(t => [t, `${t} °C`]), DATA.base_temp);
-  for (const id of ["dur", "prof", "temp"]) $(id).addEventListener("change", update);
+  fill($("disp"), Object.entries(DATA.dispatch), "nominal");
+  for (const id of ["dur", "prof", "temp", "disp"]) $(id).addEventListener("change", update);
   $("strat").addEventListener("change", draw);
   update();
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
 }
 
 function update() {
-  let c = DATA.cases[key()];
-  if (!c) {   // not every profile has every temperature: fall back to the base temperature
-    $("temp").value = DATA.base_temp; c = DATA.cases[key()];
-  }
+  if (!DATA.cases[base()]) $("temp").value = DATA.base_temp;   // not every profile has every temperature
+  const avail = DATA.cases[base() + "|available"];
+  $("disp").disabled = !avail;                                  // dispatch of all energy: base profile and temperature
+  if (!avail) $("disp").value = "nominal";
+  const c = DATA.cases[key()];
   const strategies = ORDER.filter(s => c.strategies[s] || (c.npv && c.npv[s]));
   const best = Object.entries(c.npv || {}).sort((a, b) => b[1].npv - a[1].npv)[0];
   const current = $("strat").value;
@@ -123,6 +131,7 @@ function update() {
 function series(c, s) {
   // a restricted-profile strategy keeps its path under the restricted profile's key
   if (c.strategies[s]) return c.strategies[s];
+  if (!s.startsWith("restrict_")) return null;
   const prof = s.replace("restrict_", "");
   const other = DATA.cases[`${$("dur").value}|${prof}|${$("temp").value}`];
   if (!other) return null;
@@ -144,7 +153,7 @@ function draw() {
     ["Capacity obligation", `${fmt(c.obligation * 1000)} kW`, `${DATA.vintage}: KWD ${fmt(c.kwd * 100, 2)} % x ${fmt(c.p_net, 2)} MW net`],
     ["Energy requirement", `${fmt(c.e_req, 2)} MWh`, `4 h at net achievable power; nominal ${fmt(c.e_op, 1)} MWh`],
     ["No action: first year short", firstShort < 0 ? "never" : `year ${firstShort + 1}`, `SoH after ${DATA.years} years ${fmt(ns.soh[ns.soh.length - 1] * 100, 0)} %`],
-    ["Cheapest strategy", b ? (DATA.strategies[b[0]] || b[0]) : "not searched", b ? `NPV ${fmt(b[1].npv)} k PLN/MW` : "only the no-action path for this case"],
+    ["Highest NPV", b ? (DATA.strategies[b[0]] || b[0]) : "not searched", b ? `NPV ${fmt(b[1].npv)} k PLN/MW` : "only the no-action path for this case"],
   ].map(([k, v, s]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
   // energy
   const tr = [];
@@ -153,7 +162,7 @@ function draw() {
     const x = [], y = [];
     d.year.forEach((yr, i) => { x.push(yr - 1, yr); y.push(d.start[i], d.end[i]); });
     tr.push({x, y, name: DATA.strategies[s] || s, mode: "lines",
-             line: {color: DATA.colors[s] || css("--muted"), width: s === sel ? 3 : 1.5},
+             line: {color: DATA.colors[s] || css("--muted"), width: s === sel ? 3 : 1.5, dash: FREE.has(s) ? "dot" : "solid"},
              opacity: s === sel ? 1 : 0.55, hovertemplate: "%{y:.2f} MWh"});
   }
   const band = c.bands && (c.bands[`${sel}|P90`] || c.bands[`${sel}|central`]);
@@ -172,6 +181,7 @@ function draw() {
   if (rows.length) {
     Plotly.react("npv", [{type: "bar", orientation: "h", y: rows.map(s => DATA.strategies[s] || s),
       x: rows.map(s => npv[s].vs_best), marker: {color: rows.map(s => DATA.colors[s] || css("--muted")), cornerradius: 4,
+      pattern: {shape: rows.map(s => FREE.has(s) ? "/" : ""), fgcolor: css("--surface")},
       line: {color: rows.map(s => s === sel ? css("--ink") : css("--surface")), width: rows.map(s => s === sel ? 2 : 1)}},
       text: rows.map(s => fmt(npv[s].vs_best)), textposition: "outside", cliponaxis: false,
       hovertemplate: "%{x:,.0f} k PLN<extra></extra>"}],
@@ -214,11 +224,13 @@ function draw() {
     <th class="num">vs best</th><th class="num">Shortfall, MW-years</th><th class="num">Warranty broken in year</th></tr></thead><tbody>` +
     [...rows].reverse().map(s => `<tr><td><span class="swatch" style="background:${DATA.colors[s] || "#898781"}"></span>${DATA.strategies[s] || s}</td>
       <td>${npv[s].plan}</td><td class="num">${fmt(npv[s].npv)}</td><td class="num">${fmt(npv[s].vs_best)}</td>
-      <td class="num">${fmt(npv[s].short, 2)}</td><td class="num">${npv[s].warranty_break || "kept"}</td></tr>`).join("") +
+      <td class="num">${fmt(npv[s].short, 2)}</td><td class="num">${npv[s].warranty_break === null ? "not checked" : (npv[s].warranty_break || "kept")}</td></tr>`).join("") +
     "</tbody></table>" : "<p>Only the no-action path is computed for this combination.</p>";
   $("note").textContent = "Perfect-foresight arbitrage revenue is an upper bound and is scaled by an assumed capture rate. " +
-    "Capacity-market rules, prices and costs are assumptions documented in config/assumptions.toml; they change often and " +
-    "must be verified. Real terms, contract years 1.." + DATA.years + ".";
+    "Dotted and hatched: sizes chosen for the highest NPV, which may let the battery fall short of the requirement (a " +
+    "shortfall is priced as the lost capacity payment of the missing share). Capacity-market rules, prices and costs are " +
+    "assumptions documented in config/assumptions.toml; they change often and must be verified. Real terms, contract " +
+    "years 1.." + DATA.years + ".";
 }
 init();
 </script>

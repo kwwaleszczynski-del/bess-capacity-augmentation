@@ -68,42 +68,64 @@ def requirement_mwh(cfg: dict, power_mw: float, duration_h: float, name: str | N
     raise ValueError(mode)
 
 
-def cost_path(cfg: dict, years: int, scenario: str | None = None, first_delivery_year: int | None = None) -> np.ndarray:
-    """Energy-related battery capex (PLN/MWh) by contract year 0..years: index 0 is the build (the calendar year
-    before delivery starts); an action at the start of contract year y is bought at index y - 1."""
+def cost_factor(cfg: dict, years: int, scenario: str | None = None,
+                first_delivery_year: int | None = None) -> np.ndarray:
+    """Battery system cost relative to the base year by contract year 0..years: index 0 is the build (the calendar
+    year before delivery starts); an action at the start of contract year y is bought at index y - 1. The price path
+    is that of a whole 4 h system (NREL), applied to the energy- and the power-related part alike."""
     c = cfg["costs"]
     pts = c["decline"][scenario or c["decline_base"]]
     xs = np.array([p[0] for p in pts], float)
     fs = np.array([p[1] for p in pts], float)
     first = first_delivery_year or vintage(cfg)["first_delivery_year"]
     cal = first - 1 + np.arange(years + 1)
-    factor = np.interp(cal, xs, fs) / np.interp(c["base_year"], xs, fs)
-    return c["energy_usd_per_kwh"] * c["fx_usd_pln"] * 1000 * factor
+    return np.interp(cal, xs, fs) / np.interp(c["base_year"], xs, fs)
+
+
+def cost_path(cfg: dict, years: int, scenario: str | None = None, first_delivery_year: int | None = None) -> np.ndarray:
+    """Energy-related battery capex (PLN/MWh) by contract year 0..years (see :func:`cost_factor`)."""
+    c = cfg["costs"]
+    return c["energy_usd_per_kwh"] * c["fx_usd_pln"] * 1000 * cost_factor(cfg, years, scenario, first_delivery_year)
 
 
 def economics_for(cfg: dict, power_mw: float, duration_h: float, years: int, decline: str | None = None,
-                  discount_rate: float | None = None, vintage_name: str | None = None) -> Economics:
+                  discount_rate: float | None = None, vintage_name: str | None = None,
+                  augment_premium: float | None = None, augment_fixed: float | None = None,
+                  dispatch_all: bool = False, capture: float | None = None) -> Economics:
+    """Economics of one battery; the keyword arguments override the base assumptions (sensitivities)."""
     cm, c, e = cfg["capacity_market"], cfg["costs"], cfg["economics"]
     v = vintage(cfg, vintage_name)
     fx = c["fx_usd_pln"]
+    factor = cost_factor(cfg, years, decline, v["first_delivery_year"])
     return Economics(
         power_mw=power_mw,
         e_op=power_mw * duration_h,
         obligation_mw=obligation_mw(cfg, power_mw, duration_h, vintage_name),
         capacity_price=v["price_pln_per_kw_year"] * 1000,
         shortfall_penalty=(cm["secondary_cover"] - 1) * v["price_pln_per_kw_year"] * 1000,
-        energy_cost=cost_path(cfg, years, decline, v["first_delivery_year"]),
-        power_cost=c["power_usd_per_kw"] * fx * 1000,
-        augment_premium=c["augment_premium"],
-        augment_fixed=c["augment_fixed_pln_per_mw"],
+        energy_cost=c["energy_usd_per_kwh"] * fx * 1000 * factor,
+        power_cost=c["power_usd_per_kw"] * fx * 1000 * factor[0],
+        augment_premium=c["augment_premium"] if augment_premium is None else augment_premium,
+        augment_fixed=c["augment_fixed_pln_per_mw"] if augment_fixed is None else augment_fixed,
         module_share=c["module_share"],
         replace_extra=c["replace_extra_usd_per_kwh"] * fx * 1000,
         replace_fixed=c["replace_fixed_pln_per_mw"],
         om_per_mw=c["om_usd_per_kw_year"] * fx * 1000,
         om_per_mwh=c["om_usd_per_kwh_year"] * fx * 1000,
         discount_rate=e["discount_rate"] if discount_rate is None else discount_rate,
-        arbitrage_capture=e["arbitrage_capture"],
+        arbitrage_capture=e["arbitrage_capture"] if capture is None else capture,
+        dispatch_all=dispatch_all,
     )
+
+
+def exponent_variants(cfg: dict) -> dict:
+    """Ageing-model exponents of the central model and of the sensitivity variants: {name: (z_cal, z_cyc)},
+    None where the exponent is fitted to the cell data together with the rate constants."""
+    a = cfg["aging"]
+    out = {"central": (a["z_cal"], a["z_cyc"])}
+    for v in a["variants"]:
+        out[v["name"]] = tuple(None if v[k] == "fit" else float(v[k]) for k in ("z_cal", "z_cyc"))
+    return out
 
 
 def call_penalty(cfg: dict, energy_mwh, obligation: float, name: str | None = None) -> np.ndarray:

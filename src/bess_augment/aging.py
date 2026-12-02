@@ -17,11 +17,14 @@ grows at the rate k ** (1 / z), so Q(t) = (sum_i k_i ** (1 / z) dt_i) ** z.
 The parameters are fitted to the checkup capacities of large-format LFP cells for stationary storage (Yagci et al.,
 J. Energy Storage 124, 2025; data on Zenodo, CC BY 4.0), shipped in ``resources/yagci2025_checkups_50A.csv``: eight
 cells stored at 75 % and 100 % SoC at 35 and 50 degC (calendar term) and four cells cycled at full depth in 35 and
-50 degC chambers (cycle term, after subtracting the fitted calendar ageing).
+50 degC chambers (cycle term, after subtracting the fitted calendar ageing). Four checkups per cell, up to 873 days
+and 1 500 cycles, do not pin down the exponents: by default they are fixed (z_cal = 0.5, z_cyc = 1), and
+``fit_cells(z_cal=None, z_cyc=None)`` fits them as well.
 
 Usage:
     from bess_augment.aging import AgingModel, profile_stress, fit_cells
     fit = fit_cells()                          # parameters, standard errors, residuals
+    free = fit_cells(z_cyc=None)               # cycle exponent fitted too
     stress = profile_stress(soc_15min, dt_hours=0.25)
 """
 from __future__ import annotations
@@ -168,8 +171,9 @@ def _fit(data: pd.DataFrame, loss_fn, names: list[str], x0, lower, upper, scale)
                      cov=cov[:k, :k] * np.outer(scale, scale))
 
 
-def fit_calendar(cells: pd.DataFrame) -> FitResult:
-    """k_cal, Ea_cal and gamma on the storage cells (z_cal = 0.5), with a free initial capacity per cell.
+def fit_calendar(cells: pd.DataFrame, z: float | None = 0.5) -> FitResult:
+    """k_cal, Ea_cal and gamma on the storage cells with a fixed time exponent ``z`` (None: z_cal fitted too), with a
+    free initial capacity per cell.
 
     Checkup 0 (formation, on another cycler) is excluded: several cells gained 1-3 % capacity between it and the
     first regular checkup, a measurement offset rather than ageing.
@@ -179,37 +183,49 @@ def fit_calendar(cells: pd.DataFrame) -> FitResult:
 
     def loss(p, x):
         return p["k_cal"] * arrhenius(x["chamber_temp_c"], p["ea_cal"]) * np.exp(p["gamma"] * (x["soc"] - 0.5)) \
-            * x["days"] ** 0.5
+            * x["days"] ** (z if z is not None else p["z_cal"])
 
-    res = _fit(d, loss, ["k_cal", "ea_cal", "gamma"], [2e-3, 40_000, 1.0], [1e-5, 0, -10], [1e-1, 150_000, 10],
-               [1e-3, 1e4, 1.0])
-    res.params["z_cal"] = 0.5
+    names, x0, lo, hi = ["k_cal", "ea_cal", "gamma"], [2e-3, 40_000, 1.0], [1e-5, 0, -10], [1e-1, 150_000, 10]
+    sc = [1e-3, 1e4, 1.0]
+    if z is None:
+        names, x0, lo, hi, sc = names + ["z_cal"], x0 + [0.5], lo + [0.2], hi + [1.0], sc + [1.0]
+    res = _fit(d, loss, names, x0, lo, hi, sc)
+    if z is not None:
+        res.params["z_cal"] = z
     return res
 
 
-def fit_cycle(cells: pd.DataFrame, calendar: AgingModel) -> FitResult:
-    """k_cyc and Ea_cyc (z_cyc = 1) on the cycling cells at their measured temperature, after subtracting the
-    calendar ageing the fitted calendar model predicts for their test time (averaged over SoC 0..1)."""
+def fit_cycle(cells: pd.DataFrame, calendar: AgingModel, z: float | None = 1.0) -> FitResult:
+    """k_cyc and Ea_cyc with a fixed cycle exponent ``z`` (None: z_cyc fitted too) on the cycling cells at their
+    measured temperature, after subtracting the calendar ageing the fitted calendar model predicts for their test time
+    (averaged over SoC 0..1)."""
     d = cells[(cells["mode"] == "cycling") & (cells["checkup"] > 0)].copy()
     socs = np.linspace(0, 1, 21)
     temps = d["cell_temp_c"].to_numpy(float)
-    k_cal = np.array([np.mean(calendar.k_cal_at(socs, t) ** 2) ** 0.5 for t in temps])
-    cal = k_cal * d["days"].to_numpy(float) ** 0.5
+    zc = calendar.z_cal
+    k_cal = np.array([np.mean(calendar.k_cal_at(socs, t) ** (1 / zc)) ** zc for t in temps])
+    cal = k_cal * d["days"].to_numpy(float) ** zc
     n_eq = d["checkup"].to_numpy(float)
 
     def loss(p, x):
-        return cal + p["k_cyc"] * arrhenius(temps, p["ea_cyc"]) * n_eq
+        return cal + p["k_cyc"] * arrhenius(temps, p["ea_cyc"]) * n_eq ** (z if z is not None else p["z_cyc"])
 
-    res = _fit(d, loss, ["k_cyc", "ea_cyc"], [3e-5, 30_000], [1e-8, 0], [1e-2, 150_000], [1e-5, 1e4])
-    res.params["z_cyc"] = 1.0
+    names, x0, lo, hi, sc = ["k_cyc", "ea_cyc"], [3e-5, 30_000], [1e-8, 0], [1e-2, 150_000], [1e-5, 1e4]
+    if z is None:
+        names, x0, lo, hi, sc = names + ["z_cyc"], x0 + [1.0], lo + [0.3], hi + [1.5], sc + [1.0]
+    res = _fit(d, loss, names, x0, lo, hi, sc)
+    if z is not None:
+        res.params["z_cyc"] = z
     return res
 
 
-def fit_cells(cells: pd.DataFrame | None = None) -> dict:
-    """Fit both terms; returns {'model': AgingModel, 'calendar': FitResult, 'cycle': FitResult}."""
+def fit_cells(cells: pd.DataFrame | None = None, z_cal: float | None = 0.5, z_cyc: float | None = 1.0) -> dict:
+    """Fit both terms; returns {'model': AgingModel, 'calendar': FitResult, 'cycle': FitResult}. The exponents are
+    fixed at the given values (the central model: square root of time, linear in cycles); None fits them too."""
     cells = load_cells() if cells is None else cells
-    cal = fit_calendar(cells)
-    cal_model = AgingModel(k_cal=cal.params["k_cal"], ea_cal=cal.params["ea_cal"], gamma=cal.params["gamma"])
-    cyc = fit_cycle(cells, cal_model)
-    model = cal_model.with_(k_cyc=cyc.params["k_cyc"], ea_cyc=cyc.params["ea_cyc"])
+    cal = fit_calendar(cells, z_cal)
+    cal_model = AgingModel(k_cal=cal.params["k_cal"], ea_cal=cal.params["ea_cal"], gamma=cal.params["gamma"],
+                           z_cal=cal.params["z_cal"])
+    cyc = fit_cycle(cells, cal_model, z_cyc)
+    model = cal_model.with_(k_cyc=cyc.params["k_cyc"], ea_cyc=cyc.params["ea_cyc"], z_cyc=cyc.params["z_cyc"])
     return {"model": model, "calendar": cal, "cycle": cyc}
