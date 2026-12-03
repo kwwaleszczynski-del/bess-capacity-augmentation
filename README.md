@@ -43,7 +43,7 @@ central ageing model:
 
 For the revenue-maximising profile the exponents the cell data allow put the SoH after 17 years at 57-76 % (2 h)
 and 63-78 % (4 h) instead of 62 % and 68 %, and the year +30 % headroom runs out at 10-17 instead of 11 (2 h)
-(result 4). Revenue is the perfect-foresight value; the NPV uses 80 % of it (45-100 % in result 6). The
+(result 4). Revenue is the perfect-foresight value; the NPV uses 80 % of it (43-100 % in result 6). The
 revenue-maximising schedule cycles 1.8 times a day; a cap at two cycles costs it 0.2 % of the revenue (2 h) and
 nothing for 4 h, a cap at one cycle 15 % and 6 %. Calendar ageing alone takes 3.1 % in the first year and 13 % in 17
 years at 25 degC, the floor every profile pays.
@@ -183,13 +183,13 @@ capacity payment.
 
 **Capture rate.** The NPV assumes the battery earns 80 % of the perfect-foresight arbitrage revenue. Two companion
 projects bracket that number. The median of the 40 grid batteries of 20 MW or more with a full year of data in
-Australia's NEM earned 45 % of the perfect-foresight energy revenue for the capacity it offered from October 2025
-to September 2026 (38 % against its registered capacity;
+Australia's NEM earned 43 % of the perfect-foresight energy revenue for the discharge power it offered from October
+2025 to September 2026 (interquartile range 31-49 %; 38 % against its registered capacity;
 [nem-battery-behaviour](https://github.com/kwwaleszczynski-del/nem-battery-behaviour)). A 1 MW / 2 MWh battery
 that plans each day on its own price forecast before the day-ahead gate closure earned 83 % of perfect foresight in
 a walk-forward backtest of 865 days on Polish day-ahead (SDAC) prices, not the RCE prices used here (80 % since the
 switch to 15-minute products; [pl-bess-paper-trading](https://github.com/kwwaleszczynski-del/pl-bess-paper-trading)).
-The two numbers measure different things. The NEM figure is what real operators earned on the capacity they
+The two numbers measure different things. The NEM figure is what real operators earned on the discharge power they
 offered, in a five-minute market whose revenue sits in rare price spikes that are expensive to miss: they cycled
 less than the benchmark and, the larger part, traded at worse times, partly because they hold energy back against
 spikes and for hedge contracts that are not in the public data. The 83 % is one strategy optimised for one auction:
@@ -200,7 +200,7 @@ how far real operation can fall below it. NPV in k PLN per MW (2 h / 4 h), fixed
 
 | Capture rate | NPV of (b) optimised | No action vs (b) | (c) max 2 cycles/day vs (b) | (c) max 1 cycle/day vs (b) | (a) overbuild vs (b) | (b) NPV-optimal sizes vs (b) |
 |---|---|---|---|---|---|---|
-| 45 % | 213 / 400 | +19 / +204 | +7 / 0 | -195 / -95 | -166 / -282 | +71 / +206 |
+| 43 % | 119 / 251 | +34 / +218 | +8 / 0 | -181 / -86 | -166 / -282 | +78 / +219 |
 | 60 % | 920 / 1 517 | -87 / +94 | +6 / 0 | -297 / -160 | -166 / -282 | +50 / +135 |
 | 80 % (base) | 1 862 / 3 006 | -229 / -52 | +4 / 0 | -434 / -247 | -166 / -282 | +38 / +95 |
 | 100 % | 2 804 / 4 496 | -371 / -198 | +2 / 0 | -571 / -334 | -166 / -282 | +30 / +72 |
@@ -208,9 +208,9 @@ how far real operation can fall below it. NPV in k PLN per MW (2 h / 4 h), fixed
 Arbitrage revenue is the only cash flow that scales with the capture rate, and every compliant plan keeps its
 nominal energy available and earns the full revenue of its profile, so the gaps between overbuild, augmentation and
 module replacement do not move. What moves is the value of the energy itself: the lower the capture rate, the
-further the NPV-optimal plan lets the battery fall short (re-optimised at every rate; for 4 h at 45 % it is the
-nominal battery with 2 % more energy and no augmentation, 2 k PLN ahead of no action), and no action overtakes the
-compliant plans below a capture rate between 45 and 60 % (2 h) or between 60 and 80 % (4 h). All of this holds only
+further the NPV-optimal plan lets the battery fall short (re-optimised at every rate; for 4 h at 43 % it is the
+nominal battery with 2 % more energy and no augmentation, 1 k PLN ahead of no action), and no action overtakes the
+compliant plans below a capture rate between 43 and 60 % (2 h) or between 60 and 80 % (4 h). All of this holds only
 if the missing share of the obligation can be shed at the clearing price, as this model assumes (to be verified
 against the secondary-market rules and their liquidity). Among the ways to stay compliant, the optimised
 augmentation (with or without a cap at two cycles a day) stays first at every rate; only a cap at one cycle a day
@@ -280,7 +280,7 @@ power, stored energy, no simultaneous charging and discharging, the day ends wit
 Each profile's state of charge goes through a rainflow count (ASTM E1049, three-point method) and a SoC histogram.
 The arbitrage profiles are also solved for 1-4 h in half-hour steps (the revenue-maximising one up to 8 h), which
 gives the revenue and the cycling of a battery whose energy has faded below, or grown above, its nominal value.
-Revenue in the NPV is 80 % of the perfect-foresight value (an assumed capture rate; 45, 60 and 100 % as a
+Revenue in the NPV is 80 % of the perfect-foresight value (an assumed capture rate; 43, 60 and 100 % as a
 sensitivity), in real terms, with the twelve months of prices repeated every year.
 
 ### 2. Ageing model
@@ -423,7 +423,7 @@ guarantees on one cycle a day). Actual warranties are confidential and differ by
   [pl-bess-saturation](https://github.com/kwwaleszczynski-del/pl-bess-saturation)), and a battery longer than its
   grid connection or contract was sized for may not be allowed.
 - **Perfect foresight, one price year.** The arbitrage profiles know every price of the day and the twelve months
-  from October 2025 are repeated for 17 years. Revenue is scaled by an assumed capture rate of 80 % (45-100 % in
+  from October 2025 are repeated for 17 years. Revenue is scaled by an assumed capture rate of 80 % (43-100 % in
   result 6). Balancing revenue is not modelled, so the reserve profile is valued on capacity payments and costs only
   (the strategy comparison within it is still valid: compliant strategies earn the same).
 - **The reserve profile is synthetic**; its throughput (about 220 full cycles a year for 2 h) is an assumption.
@@ -505,6 +505,9 @@ December 2026, after an independent review of the method:
   power-related part too. This raises every NPV by 110 k PLN per MW (1 752 to 1 862 k PLN for 2 h, 2 897 to
   3 006 k PLN for 4 h) and does not change any difference between strategies. An action of size zero no longer
   carries the fixed cost of an augmentation (Monte Carlo designs with adaptive sizes, +3 k PLN).
+- The lowest capture rate of the sensitivity follows the median NEM battery of nem-battery-behaviour, which is 43 %
+  (was 45 %) after that project limited its benchmark to the discharge power offered. At 43 % the NPV of the
+  optimised augmentation is 119 / 251 k PLN (was 213 / 400 at 45 %); the ranking does not change.
 
 ## Disclaimer
 
